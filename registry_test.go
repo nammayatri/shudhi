@@ -129,14 +129,20 @@ func TestRegistryRedis(t *testing.T) {
 		t.Errorf("null keySchema stored: %s", v)
 	}
 
-	// a restarted sidecar rebuilds its index from the hash
+	// a restarted sidecar rebuilds its index from the hash; a key registered
+	// before the rebuild keeps its newer expiry
 	s2 := newSidecar()
+	s2.keyIndex.add("item:7", 3600, time.Now())
 	if err := s2.loadKeyIndex(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if s2.keyIndex.len() != 1202 {
 		t.Fatalf("reloaded index has %d keys, want 1202", s2.keyIndex.len())
 	}
+	if got := s2.keyIndex.expired(time.Now().Add(2 * time.Minute)); contains(got, "item:7") {
+		t.Error("rebuild overwrote a newer registration with the stored expiry")
+	}
+	s2.keyIndex.add("item:7", 1, time.Now()) // back to 1s so the prune below takes it
 
 	// 1s entries are past TTL+grace two minutes later; batches of 500 cover all 1200
 	s2.pruneExpired(ctx, time.Now().Add(2*time.Minute))
@@ -152,4 +158,13 @@ func TestRegistryRedis(t *testing.T) {
 	if s2.keyIndex.len() != 1 || s2.Redis.HExists(ctx, hash, "item:long").Val() {
 		t.Error("clear did not remove item:long from hash and index")
 	}
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

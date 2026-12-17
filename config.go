@@ -119,9 +119,6 @@ func (s *Sidecar) tryConnect(ctx context.Context) error {
 	if err := s.Register(ctx); err != nil {
 		return fmt.Errorf("register: %w", err)
 	}
-	if err := s.loadKeyIndex(ctx); err != nil {
-		return fmt.Errorf("load key registry: %w", err)
-	}
 
 	connectCtx, cancel := context.WithCancel(ctx)
 	s.connectCancel = cancel

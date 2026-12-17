@@ -57,12 +57,6 @@ func (x *keyIndex) remove(keys []string) {
 	}
 }
 
-func (x *keyIndex) reset() {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	x.exp = map[string]time.Time{}
-}
-
 // expired returns the keys whose cache entries ended more than the grace ago.
 func (x *keyIndex) expired(now time.Time) []string {
 	x.mu.Lock()
@@ -160,9 +154,10 @@ func (s *Sidecar) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 
 // loadKeyIndex rebuilds the index from this pod's hash. Only a restarted
 // sidecar in a still-running pod finds anything here; without this, fields it
-// wrote before the restart would never be pruned.
+// wrote before the restart would never be pruned. Entries already in the index
+// win: they come from registrations made since this sidecar started, which are
+// newer than anything stored.
 func (s *Sidecar) loadKeyIndex(ctx context.Context) error {
-	s.keyIndex.reset()
 	var cursor uint64
 	loaded := 0
 	for {
@@ -172,6 +167,9 @@ func (s *Sidecar) loadKeyIndex(ctx context.Context) error {
 		}
 		s.keyIndex.mu.Lock()
 		for i := 0; i+1 < len(kv); i += 2 {
+			if _, seen := s.keyIndex.exp[kv[i]]; seen {
+				continue
+			}
 			if at, ttl, ok := parseRegValue(kv[i+1]); ok {
 				s.keyIndex.exp[kv[i]] = expiryOf(at, ttl)
 			} else {
@@ -194,7 +192,12 @@ func (s *Sidecar) loadKeyIndex(ctx context.Context) error {
 // PruneRegistry removes keys whose cache entries have expired, so the hash
 // holds roughly what the app is caching right now rather than everything it
 // has ever cached.
+//
+// It runs off the connect path: rebuilding the index only matters for pruning,
+// so a slow or failing HSCAN must never hold up clears or gets. Until the
+// rebuild succeeds, pruning still covers everything registered since start.
 func (s *Sidecar) PruneRegistry(ctx context.Context) {
+	loaded := s.tryLoadKeyIndex(ctx)
 	ticker := time.NewTicker(registryPruneInterval)
 	defer ticker.Stop()
 	for {
@@ -202,9 +205,22 @@ func (s *Sidecar) PruneRegistry(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !loaded {
+				loaded = s.tryLoadKeyIndex(ctx)
+			}
 			s.pruneExpired(ctx, time.Now())
 		}
 	}
+}
+
+func (s *Sidecar) tryLoadKeyIndex(ctx context.Context) bool {
+	if err := s.loadKeyIndex(ctx); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("key registry: rebuilding index from %s failed (retrying next prune): %v", s.keysKey(), err)
+		}
+		return false
+	}
+	return true
 }
 
 func (s *Sidecar) pruneExpired(ctx context.Context, now time.Time) {
