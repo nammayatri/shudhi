@@ -9,8 +9,6 @@ pipeline {
     environment {
         PROD_ECR_REGISTRY    = '147728078333.dkr.ecr.ap-south-1.amazonaws.com'
         PROD_REGION          = 'ap-south-1'
-        SANDBOX_ECR_REGISTRY = '463356420488.dkr.ecr.ap-south-1.amazonaws.com'
-        SANDBOX_REGION       = 'ap-south-1'
         REPO_NAME            = 'shudhi'
         // TAG is set after checkout (see Checkout stage): a Groovy expression
         // here is rejected when the environment is built, which fails the run
@@ -81,30 +79,6 @@ pipeline {
                 // sh "docker push ${PROD_ECR_REGISTRY}/${REPO_NAME}-dashboard:latest"
             }
         }
-
-        stage('Push to Sandbox ECR') {
-            when {
-                anyOf {
-                    branch 'main'
-                    buildingTag()
-                }
-            }
-            steps {
-                sh "aws ecr get-login-password --region ${SANDBOX_REGION} | docker login --username AWS --password-stdin ${SANDBOX_ECR_REGISTRY}"
-
-                // Sidecar
-                sh "docker tag ${REPO_NAME}:${TAG} ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}:${TAG}"
-                sh "docker tag ${REPO_NAME}:${TAG} ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}:latest"
-                sh "docker push ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}:${TAG}"
-                sh "docker push ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}:latest"
-
-                // Dashboard
-                // sh "docker tag ${REPO_NAME}-dashboard:${TAG} ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}-dashboard:${TAG}"
-                // sh "docker tag ${REPO_NAME}-dashboard:${TAG} ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}-dashboard:latest"
-                // sh "docker push ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}-dashboard:${TAG}"
-                // sh "docker push ${SANDBOX_ECR_REGISTRY}/${REPO_NAME}-dashboard:latest"
-            }
-        }
     }
 
     post {
@@ -112,13 +86,13 @@ pipeline {
             // env.X, not bare names: if the run fails before the environment
             // is set up, a bare name throws and hides the original error
             script {
-                [env.PROD_ECR_REGISTRY, env.SANDBOX_ECR_REGISTRY].findAll { it }.each { reg ->
+                [env.PROD_ECR_REGISTRY].findAll { it }.each { reg ->
                     sh "docker logout ${reg} || true"
                 }
             }
         }
         success {
-            echo "Images pushed to both ECRs with tag: ${env.TAG}"
+            echo "Image pushed to ECR with tag: ${env.TAG}"
         }
         failure {
             echo 'Build failed.'
