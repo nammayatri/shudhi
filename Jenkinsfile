@@ -21,7 +21,20 @@ pipeline {
         stage('Checkout') {
             steps {
                 script {
-                    def scmVars = checkout scm
+                    // Check out the branch tip, not the revision Jenkins recorded
+                    // at its last branch scan: that recording goes stale (or points
+                    // at a commit that no longer exists after a history rewrite)
+                    // whenever scans don't run, and `checkout scm` then fails.
+                    def scmVars
+                    if (env.TAG_NAME) {
+                        scmVars = checkout scm
+                    } else {
+                        scmVars = checkout([
+                            $class           : 'GitSCM',
+                            branches         : [[name: "refs/heads/${env.BRANCH_NAME}"]],
+                            userRemoteConfigs: scm.userRemoteConfigs,
+                        ])
+                    }
                     env.TAG = scmVars.GIT_COMMIT.substring(0, 7)
                 }
                 echo "Image tag: ${env.TAG}"
