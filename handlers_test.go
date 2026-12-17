@@ -88,3 +88,24 @@ func TestAllAPIRoutesRequireToken(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyRefresh(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"old sidecar refresh is applied", `{"action":"refresh","payload":{"keyInfix":"a"},"originPod":"p1"}`, true},
+		{"new sidecar refresh is left to the log", `{"action":"refresh","payload":{},"originPod":"p1","streamId":"1-0"}`, false},
+		{"own refresh is skipped", `{"action":"refresh","payload":{},"originPod":"self"}`, false},
+		{"other actions are ignored", `{"action":"noop","originPod":"p1"}`, false},
+		{"garbage is ignored", `not json`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, got := legacyRefresh(tc.payload, "self"); got != tc.want {
+				t.Errorf("legacyRefresh = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
