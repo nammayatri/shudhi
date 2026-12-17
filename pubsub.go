@@ -68,12 +68,14 @@ func (s *Sidecar) SubscribePubSub(ctx context.Context) {
 	}
 }
 
-// runPubSubLoop handles targeted pod requests only. Refreshes come off the
-// durable log instead — see ConsumeRefreshLog.
+// runPubSubLoop handles targeted pod requests. Refreshes come off the durable
+// log instead — see ConsumeRefreshLog — except those from sidecars that
+// predate the log, which still arrive on the broadcast channel.
 func (s *Sidecar) runPubSubLoop(ctx context.Context) error {
+	broadcastCh := pubsubChannel(s.AppInfo.ServiceName)
 	requestCh := podRequestChannel(s.AppInfo.ServiceName, s.AppInfo.PodName)
 
-	sub := s.Redis.Subscribe(ctx, requestCh)
+	sub := s.Redis.Subscribe(ctx, broadcastCh, requestCh)
 	defer sub.Close()
 
 	// confirm subscription is active before proceeding
@@ -82,7 +84,7 @@ func (s *Sidecar) runPubSubLoop(ctx context.Context) error {
 	}
 
 	ch := sub.Channel()
-	log.Printf("subscribed to [%s]", requestCh)
+	log.Printf("subscribed to [%s, %s]", broadcastCh, requestCh)
 
 	for {
 		select {
@@ -92,9 +94,43 @@ func (s *Sidecar) runPubSubLoop(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("channel closed")
 			}
-			s.handlePodRequest(ctx, msg.Payload)
+			switch msg.Channel {
+			case broadcastCh:
+				s.handleLegacyBroadcast(ctx, msg.Payload)
+			case requestCh:
+				s.handlePodRequest(ctx, msg.Payload)
+			}
 		}
 	}
+}
+
+// handleLegacyBroadcast applies refreshes published by sidecars from before
+// the refresh log, which only send over pub/sub. Without it, a clear made
+// through an old pod during a rolling upgrade would never reach upgraded pods.
+// Messages carrying a streamId came from an upgraded sidecar and are also in
+// the log, so they are left to ConsumeRefreshLog. Safe to drop once every
+// sidecar reads the log.
+func (s *Sidecar) handleLegacyBroadcast(ctx context.Context, payload string) {
+	m, ok := legacyRefresh(payload, s.AppInfo.PodName)
+	if !ok {
+		return
+	}
+	// off the receive loop, so retries can't stall targeted pod requests
+	go s.safeGo("legacyrefresh", func() { s.applyRefreshWithRetry(ctx, m) })()
+}
+
+// legacyRefresh reports whether a broadcast is a refresh this pod must apply
+// from pub/sub: one from another pod that isn't also in the refresh log.
+func legacyRefresh(payload, self string) (PubSubMessage, bool) {
+	var m PubSubMessage
+	if err := json.Unmarshal([]byte(payload), &m); err != nil {
+		log.Printf("pubsub: bad broadcast: %v", err)
+		return m, false
+	}
+	if m.Action != "refresh" || m.StreamID != "" || m.OriginPod == self {
+		return m, false
+	}
+	return m, true
 }
 
 // applyRefreshWithRetry clears the local app's cache, retrying a few times.
