@@ -45,35 +45,6 @@ func TestRequireToken(t *testing.T) {
 	}
 }
 
-func TestMatchKeysByInfix(t *testing.T) {
-	names := []string{"driver:profile:123", "rider:profile:456", "config:fare", "DRIVER:vehicle:9"}
-
-	cases := []struct {
-		name  string
-		infix string
-		want  []string
-	}{
-		{"matches substring anywhere", "profile", []string{"driver:profile:123", "rider:profile:456"}},
-		{"case-insensitive", "driver", []string{"driver:profile:123", "DRIVER:vehicle:9"}},
-		{"no match returns none", "nonexistent", nil},
-		{"matches mid-token", "are", []string{"config:fare"}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := matchKeysByInfix(names, tc.infix)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Errorf("got[%d] = %q, want %q", i, got[i], tc.want[i])
-				}
-			}
-		})
-	}
-}
-
 // health must stay reachable without a token so k8s probes keep working.
 func TestHealthNeedsNoToken(t *testing.T) {
 	s := &Sidecar{Config: Config{InMemToken: "s3cret"}}

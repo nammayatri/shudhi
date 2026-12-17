@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,33 +28,92 @@ const (
 	registryBatch = 500
 )
 
-// keyIndex mirrors this pod's registry hash in memory: key name → when its
-// cache entry expires (zero = registered without a TTL, never expires). Pruning
-// works from this index, so it never has to read the hash back from Redis.
+// keyIndex mirrors this pod's registry hash in memory: key name → what was
+// stored for it. Pruning and clears work from this index, so neither has to
+// read the hash back from Redis; it holds enough to rewrite a field exactly if
+// a clear has to be undone.
 type keyIndex struct {
-	mu  sync.Mutex
-	exp map[string]time.Time
+	mu      sync.Mutex
+	entries map[string]indexEntry
+}
+
+type indexEntry struct {
+	at     time.Time        // registeredAt
+	ttl    int              // ttlInSeconds; 0 = no TTL, never expires
+	schema *json.RawMessage // nil unless the app sent one
+}
+
+func (e indexEntry) expiresAt() time.Time { return expiryOf(e.at, e.ttl) }
+
+func (e indexEntry) value() string {
+	b, _ := json.Marshal(regValue{KeySchema: e.schema, TTLInSeconds: e.ttl, RegisteredAt: e.at.UTC().Format(time.RFC3339)})
+	return string(b)
 }
 
 func newKeyIndex() *keyIndex {
-	return &keyIndex{exp: map[string]time.Time{}}
+	return &keyIndex{entries: map[string]indexEntry{}}
 }
 
 // add records a registration and reports whether the index was empty, which
 // means the write is about to create the hash and must also give it a TTL.
-func (x *keyIndex) add(key string, ttl int, now time.Time) (wasEmpty bool) {
+func (x *keyIndex) add(key string, e indexEntry) (wasEmpty bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	wasEmpty = len(x.exp) == 0
-	x.exp[key] = expiryOf(now, ttl)
+	wasEmpty = len(x.entries) == 0
+	x.entries[key] = e
 	return wasEmpty
+}
+
+// addIfAbsent records an entry read back from Redis; anything already in the
+// index came from a registration made since start, which is newer.
+func (x *keyIndex) addIfAbsent(key string, e indexEntry) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if _, ok := x.entries[key]; ok {
+		return false
+	}
+	x.entries[key] = e
+	return true
 }
 
 func (x *keyIndex) remove(keys []string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	for _, k := range keys {
-		delete(x.exp, k)
+		delete(x.entries, k)
+	}
+}
+
+// take removes and returns the entries a clear covers: those whose name
+// contains infix (case-insensitive), or all of them for an empty infix.
+func (x *keyIndex) take(infix string) map[string]indexEntry {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if infix == "" {
+		out := x.entries
+		x.entries = map[string]indexEntry{}
+		return out
+	}
+	lower := strings.ToLower(infix)
+	out := map[string]indexEntry{}
+	for k, e := range x.entries {
+		if strings.Contains(strings.ToLower(k), lower) {
+			out[k] = e
+			delete(x.entries, k)
+		}
+	}
+	return out
+}
+
+// putBack restores entries taken for a clear that didn't land, without
+// overwriting registrations that arrived in the meantime.
+func (x *keyIndex) putBack(entries map[string]indexEntry) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for k, e := range entries {
+		if _, ok := x.entries[k]; !ok {
+			x.entries[k] = e
+		}
 	}
 }
 
@@ -62,8 +122,8 @@ func (x *keyIndex) expired(now time.Time) []string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	var out []string
-	for k, e := range x.exp {
-		if !e.IsZero() && now.Sub(e) > registryExpiryGrace {
+	for k, e := range x.entries {
+		if exp := e.expiresAt(); !exp.IsZero() && now.Sub(exp) > registryExpiryGrace {
 			out = append(out, k)
 		}
 	}
@@ -73,7 +133,7 @@ func (x *keyIndex) expired(now time.Time) []string {
 func (x *keyIndex) len() int {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return len(x.exp)
+	return len(x.entries)
 }
 
 func expiryOf(registeredAt time.Time, ttl int) time.Time {
@@ -91,16 +151,19 @@ type regValue struct {
 }
 
 // parseRegValue reads a stored value back, for rebuilding the index.
-func parseRegValue(raw string) (registeredAt time.Time, ttl int, ok bool) {
+func parseRegValue(raw string) (indexEntry, bool) {
 	var v regValue
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		return time.Time{}, 0, false
+		return indexEntry{}, false
 	}
 	t, err := time.Parse(time.RFC3339, v.RegisteredAt)
 	if err != nil {
-		return time.Time{}, 0, false
+		return indexEntry{}, false
 	}
-	return t, v.TTLInSeconds, true
+	if v.KeySchema != nil && string(*v.KeySchema) == "null" {
+		v.KeySchema = nil
+	}
+	return indexEntry{at: t, ttl: v.TTLInSeconds, schema: v.KeySchema}, true
 }
 
 // --- registerKey: app registers a cached key ---
@@ -124,25 +187,24 @@ func (s *Sidecar) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	v := regValue{TTLInSeconds: req.TTLInSeconds, RegisteredAt: now.UTC().Format(time.RFC3339)}
+	e := indexEntry{at: time.Now().Truncate(time.Second), ttl: req.TTLInSeconds}
 	if req.KeySchema != nil && string(*req.KeySchema) != "null" {
-		v.KeySchema = req.KeySchema
+		e.schema = req.KeySchema
 	}
-	val, _ := json.Marshal(v)
+	val := e.value()
 
 	ctx := r.Context()
 	key := s.keysKey()
 	var err error
-	if s.keyIndex.add(req.KeyName, req.TTLInSeconds, now) {
+	if s.keyIndex.add(req.KeyName, e) {
 		// this write creates the hash: give it a TTL now, in case the pod dies
 		// before its next heartbeat renews it
 		pipe := s.Redis.Pipeline()
-		pipe.HSet(ctx, key, req.KeyName, string(val))
+		pipe.HSet(ctx, key, req.KeyName, val)
 		pipe.Expire(ctx, key, keysRegistryTTL)
 		_, err = pipe.Exec(ctx)
 	} else {
-		err = s.Redis.HSet(ctx, key, req.KeyName, string(val)).Err()
+		err = s.Redis.HSet(ctx, key, req.KeyName, val).Err()
 	}
 	if err != nil {
 		s.keyIndex.remove([]string{req.KeyName})
@@ -165,19 +227,15 @@ func (s *Sidecar) loadKeyIndex(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		s.keyIndex.mu.Lock()
 		for i := 0; i+1 < len(kv); i += 2 {
-			if _, seen := s.keyIndex.exp[kv[i]]; seen {
-				continue
+			e, ok := parseRegValue(kv[i+1])
+			if !ok {
+				e = indexEntry{} // unreadable: keep it listed, like a key without TTL
 			}
-			if at, ttl, ok := parseRegValue(kv[i+1]); ok {
-				s.keyIndex.exp[kv[i]] = expiryOf(at, ttl)
-			} else {
-				s.keyIndex.exp[kv[i]] = time.Time{} // unreadable: keep, like a key without TTL
+			if s.keyIndex.addIfAbsent(kv[i], e) {
+				loaded++
 			}
-			loaded++
 		}
-		s.keyIndex.mu.Unlock()
 		cursor = next
 		if cursor == 0 {
 			break
