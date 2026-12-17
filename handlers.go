@@ -15,9 +15,6 @@ import (
 
 const maxBroadcastRetries = 3
 
-// how long a pod's registered-key hash survives without being touched
-const keysRegistryTTL = 3 * 24 * time.Hour
-
 func (s *Sidecar) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/registerKey", s.requireToken(s.handleRegisterKey))
@@ -58,45 +55,6 @@ func (s *Sidecar) requireReady(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
-}
-
-// --- registerKey: app registers a cached key ---
-
-type RegisterKeyReq struct {
-	KeyName      string           `json:"keyName"`
-	KeySchema    *json.RawMessage `json:"keySchema"`
-	TTLInSeconds int              `json:"ttlInSeconds,omitempty"`
-}
-
-func (s *Sidecar) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
-	if !s.IsReady() {
-		// accept silently — don't break the app, keys will re-register later
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	var req RegisterKeyReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	val, _ := json.Marshal(map[string]any{
-		"keySchema":    req.KeySchema,
-		"ttlInSeconds": req.TTLInSeconds,
-		"registeredAt": time.Now().UTC().Format(time.RFC3339),
-	})
-
-	ctx := r.Context()
-	key := s.keysKey()
-	pipe := s.Redis.Pipeline()
-	pipe.HSet(ctx, key, req.KeyName, string(val))
-	pipe.Expire(ctx, key, keysRegistryTTL)
-	if _, err := pipe.Exec(ctx); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
 }
 
 // --- services: list all service names ---
@@ -543,6 +501,7 @@ func (s *Sidecar) deregisterKeys(ctx context.Context, keyInfix *string) keysSnap
 		log.Printf("deregister %d keys from %s failed: %v", len(names), hashKey, err)
 		return keysSnapshot{} // nothing came out, so there's nothing to put back
 	}
+	s.keyIndex.remove(names)
 	return snap
 }
 
@@ -574,6 +533,15 @@ func (s *Sidecar) restoreKeys(ctx context.Context, snap keysSnapshot) {
 		log.Printf("restoring %d keys to %s failed: %v", len(snap.fields), hashKey, err)
 		return
 	}
+	s.keyIndex.mu.Lock()
+	for name, meta := range snap.fields {
+		if at, ttl, ok := parseRegValue(meta); ok {
+			s.keyIndex.exp[name] = expiryOf(at, ttl)
+		} else {
+			s.keyIndex.exp[name] = time.Time{}
+		}
+	}
+	s.keyIndex.mu.Unlock()
 	log.Printf("refresh failed — restored %d keys to %s", len(snap.fields), hashKey)
 }
 
