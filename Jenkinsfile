@@ -12,13 +12,19 @@ pipeline {
         SANDBOX_ECR_REGISTRY = '463356420488.dkr.ecr.ap-south-1.amazonaws.com'
         SANDBOX_REGION       = 'ap-south-1'
         REPO_NAME            = 'shudhi'
-        TAG                  = "${env.GIT_COMMIT?.take(7) ?: 'latest'}"
+        // TAG is set after checkout (see Checkout stage): a Groovy expression
+        // here is rejected when the environment is built, which fails the run
+        // before any stage starts
     }
 
     stages {
         stage('Checkout') {
             steps {
-                checkout scm
+                script {
+                    def scmVars = checkout scm
+                    env.TAG = scmVars.GIT_COMMIT.substring(0, 7)
+                }
+                echo "Image tag: ${env.TAG}"
             }
         }
 
@@ -88,11 +94,16 @@ pipeline {
 
     post {
         always {
-            sh "docker logout ${PROD_ECR_REGISTRY} || true"
-            sh "docker logout ${SANDBOX_ECR_REGISTRY} || true"
+            // env.X, not bare names: if the run fails before the environment
+            // is set up, a bare name throws and hides the original error
+            script {
+                [env.PROD_ECR_REGISTRY, env.SANDBOX_ECR_REGISTRY].findAll { it }.each { reg ->
+                    sh "docker logout ${reg} || true"
+                }
+            }
         }
         success {
-            echo "Images pushed to both ECRs with tag: ${TAG}"
+            echo "Images pushed to both ECRs with tag: ${env.TAG}"
         }
         failure {
             echo 'Build failed.'
