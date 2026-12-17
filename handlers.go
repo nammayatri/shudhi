@@ -449,111 +449,90 @@ func (s *Sidecar) handleRefresh(w http.ResponseWriter, r *http.Request) {
 // keysSnapshot holds registry entries pulled ahead of a refresh, so they can go
 // back if the refresh never lands. Zero value means nothing was removed.
 type keysSnapshot struct {
-	fields map[string]string
-	ttl    time.Duration
+	entries map[string]indexEntry
 }
 
 // deregisterKeys removes cleared keys from this pod's registry hash, so the
 // dashboard stops listing keys that are no longer cached. Matching mirrors the
 // /api/keys pattern filter: case-insensitive substring. A nil or empty infix
-// means "everything is being cleared", so every field goes.
+// means "everything is being cleared", so the whole hash goes.
+//
+// It works from the in-memory key index and never reads the hash: a clear runs
+// on every pod of the service, and reading each pod's whole hash for every
+// config change is a lot of traffic for a listing.
 //
 // Called *before* the app is asked to clear; the returned snapshot goes back
 // via restoreKeys if that clear fails. Only ever touches this sidecar's own
 // hash — peer pods do the same for themselves when they apply the broadcast.
 func (s *Sidecar) deregisterKeys(ctx context.Context, keyInfix *string) keysSnapshot {
 	hashKey := s.keysKey()
+	infix := ""
+	if keyInfix != nil {
+		infix = *keyInfix
+	}
+	taken := s.keyIndex.take(infix)
 
-	entries, err := s.Redis.HGetAll(ctx, hashKey).Result()
-	if err != nil {
-		log.Printf("deregister keys: reading %s failed: %v", hashKey, err)
-		return keysSnapshot{}
+	if infix == "" {
+		// DEL also catches fields a restarted sidecar hasn't loaded into its index yet
+		if err := s.Redis.Del(ctx, hashKey).Err(); err != nil {
+			log.Printf("deregister: deleting %s failed: %v", hashKey, err)
+			s.keyIndex.putBack(taken)
+			return keysSnapshot{}
+		}
+		return keysSnapshot{entries: taken}
 	}
-	if len(entries) == 0 {
-		return keysSnapshot{}
-	}
-
-	all := make([]string, 0, len(entries))
-	for name := range entries {
-		all = append(all, name)
-	}
-	names := all
-	if keyInfix != nil && *keyInfix != "" {
-		names = matchKeysByInfix(all, *keyInfix)
-	}
-	if len(names) == 0 {
+	if len(taken) == 0 {
 		return keysSnapshot{}
 	}
 
-	// keep the remaining TTL so a restore doesn't silently extend the entry's life
-	ttl, err := s.Redis.TTL(ctx, hashKey).Result()
-	if err != nil || ttl <= 0 {
-		ttl = keysRegistryTTL
+	names := make([]string, 0, len(taken))
+	for name := range taken {
+		names = append(names, name)
 	}
-
-	snap := keysSnapshot{fields: make(map[string]string, len(names)), ttl: ttl}
-	for _, name := range names {
-		snap.fields[name] = entries[name]
+	for start := 0; start < len(names); start += registryBatch {
+		batch := names[start:min(start+registryBatch, len(names))]
+		if err := s.Redis.HDel(ctx, hashKey, batch...).Err(); err != nil {
+			log.Printf("deregister %d keys from %s failed: %v", len(batch), hashKey, err)
+			// put the whole set back: some fields may be gone already, and
+			// restoreKeys rewrites them
+			s.restoreKeys(ctx, keysSnapshot{entries: taken})
+			return keysSnapshot{}
+		}
 	}
-
-	// HDel drops the hash itself once the last field goes, so no separate Del
-	if err := s.Redis.HDel(ctx, hashKey, names...).Err(); err != nil {
-		log.Printf("deregister %d keys from %s failed: %v", len(names), hashKey, err)
-		return keysSnapshot{} // nothing came out, so there's nothing to put back
-	}
-	s.keyIndex.remove(names)
-	return snap
+	return keysSnapshot{entries: taken}
 }
 
 // restoreKeys puts a snapshot back after a refresh that didn't land. It detaches
 // from the caller's context so a cancelled request can't skip the compensating
 // write and leave the registry missing keys that are still cached.
 func (s *Sidecar) restoreKeys(ctx context.Context, snap keysSnapshot) {
-	if len(snap.fields) == 0 {
+	if len(snap.entries) == 0 {
 		return
 	}
 	hashKey := s.keysKey()
-
-	vals := make([]any, 0, len(snap.fields)*2)
-	for name, meta := range snap.fields {
-		vals = append(vals, name, meta)
-	}
-	ttl := snap.ttl
-	if ttl <= 0 {
-		ttl = keysRegistryTTL
-	}
+	s.keyIndex.putBack(snap.entries)
 
 	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
 	pipe := s.Redis.Pipeline()
-	pipe.HSet(restoreCtx, hashKey, vals...)
-	pipe.Expire(restoreCtx, hashKey, ttl)
+	vals := make([]any, 0, 2*registryBatch)
+	for name, e := range snap.entries {
+		vals = append(vals, name, e.value())
+		if len(vals) == 2*registryBatch {
+			pipe.HSet(restoreCtx, hashKey, vals...)
+			vals = make([]any, 0, 2*registryBatch)
+		}
+	}
+	if len(vals) > 0 {
+		pipe.HSet(restoreCtx, hashKey, vals...)
+	}
+	pipe.Expire(restoreCtx, hashKey, keysRegistryTTL)
 	if _, err := pipe.Exec(restoreCtx); err != nil {
-		log.Printf("restoring %d keys to %s failed: %v", len(snap.fields), hashKey, err)
+		log.Printf("restoring %d keys to %s failed: %v", len(snap.entries), hashKey, err)
 		return
 	}
-	s.keyIndex.mu.Lock()
-	for name, meta := range snap.fields {
-		if at, ttl, ok := parseRegValue(meta); ok {
-			s.keyIndex.exp[name] = expiryOf(at, ttl)
-		} else {
-			s.keyIndex.exp[name] = time.Time{}
-		}
-	}
-	s.keyIndex.mu.Unlock()
-	log.Printf("refresh failed — restored %d keys to %s", len(snap.fields), hashKey)
-}
-
-func matchKeysByInfix(names []string, keyInfix string) []string {
-	infix := strings.ToLower(keyInfix)
-	var matched []string
-	for _, name := range names {
-		if strings.Contains(strings.ToLower(name), infix) {
-			matched = append(matched, name)
-		}
-	}
-	return matched
+	log.Printf("refresh failed — restored %d keys to %s", len(snap.entries), hashKey)
 }
 
 // --- health ---
