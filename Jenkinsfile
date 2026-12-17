@@ -21,20 +21,22 @@ pipeline {
         stage('Checkout') {
             steps {
                 script {
-                    // Check out the branch tip, not the revision Jenkins recorded
-                    // at its last branch scan: that recording goes stale (or points
-                    // at a commit that no longer exists after a history rewrite)
-                    // whenever scans don't run, and `checkout scm` then fails.
-                    def scmVars
-                    if (env.TAG_NAME) {
-                        scmVars = checkout scm
-                    } else {
-                        scmVars = checkout([
-                            $class           : 'GitSCM',
-                            branches         : [[name: "refs/heads/${env.BRANCH_NAME}"]],
-                            userRemoteConfigs: scm.userRemoteConfigs,
-                        ])
-                    }
+                    // Check out the tip of the branch (or the tag) being built.
+                    // Neither `checkout scm` nor any use of `scm` works here: in a
+                    // multibranch job both resolve the revision recorded at the last
+                    // branch scan, and when that is stale or gone (scans don't run,
+                    // history was rewritten) they fail with "Could not determine
+                    // exact tip revision".
+                    def ref = env.TAG_NAME ? "refs/tags/${env.TAG_NAME}" : "refs/heads/${env.BRANCH_NAME}"
+                    def scmVars = checkout([
+                        $class           : 'GitSCM',
+                        branches         : [[name: ref]],
+                        userRemoteConfigs: [[
+                            url          : 'git@github.com:nammayatri/shudhi.git',
+                            credentialsId: '1',
+                            refspec      : '+refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/*',
+                        ]],
+                    ])
                     env.TAG = scmVars.GIT_COMMIT.substring(0, 7)
                 }
                 echo "Image tag: ${env.TAG}"
