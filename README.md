@@ -131,7 +131,7 @@ The dashboard's nginx injects the token server-side via its own `INMEM_TOKEN` en
 
 **Clearing cache**: When you clear a key, the sidecar broadcasts to all pods of that service. Each pod's sidecar receives the message and calls its local app's `/refresh` endpoint, which removes the entry from the app's in-memory cache. The stale data is gone from every pod within seconds.
 
-**Key registration**: When your app registers a key, the sidecar stores the metadata (key name, schema, TTL) so the dashboard can list it. This is just a registry for browsing — the actual cached data always lives in your app's memory.
+**Key registration**: When your app registers a key, the sidecar stores the metadata (key name, schema, TTL) so the dashboard can list it. This is just a registry for browsing — the actual cached data always lives in your app's memory. Each key is a field in the pod's registry hash, and it is removed a minute after its `ttlInSeconds` runs out, so the hash holds roughly what the app is caching now. Keys registered without a TTL stay until cleared or the pod goes away. The hash itself expires 15 minutes after the pod's last heartbeat, so a pod that dies without deregistering doesn't leave it behind for long.
 
 **Clears are delivered through a durable log, not pub/sub.** Redis pub/sub is fire-and-forget — a pod that's disconnected when a clear is published never receives it, and reconnecting doesn't replay it. So a refresh is appended to `inmem:refreshlog:<service>` (a Redis Stream capped at 1000 entries, 24h TTL), and every pod of that service reads from it with a blocking `XREAD`.
 
@@ -145,7 +145,7 @@ A freshly started pod begins at the tail rather than replaying history its cache
 
 **Registry cleanup**: Registry entries are removed *before* the app is asked to clear, and put back (with their remaining TTL) if the clear doesn't land — on a transport error, a non-2xx from the app, or all pub/sub retries failing. A stale listing is better than a missing one: the key is still cached, so it should still be visible. After a pod's cache is cleared, that pod's sidecar removes the matching entries from its own registry hash, so the dashboard stops listing keys that are no longer cached. A `keyInfix` clears matching entries (case-insensitive substring, same matching as the `/api/keys` filter); no infix means the whole cache was cleared, so the pod's entire registry hash is dropped. Each sidecar only ever touches its own hash, and pod registration is untouched — the pod still appears in the dashboard, just with no keys until your app registers them again. **Keys come back only when your app calls `/api/registerKey` again**, so if you register keys once at startup, cleared keys won't be listed again until the next restart.
 
-**Redis is only for coordination** — sidecar discovery, message routing, and key metadata. The persistent keys are pod liveness (60s TTL), key metadata (3-day TTL), the refresh log (24h TTL, capped at 1000 entries), and each pod's refresh cursor (24h TTL), all self-cleaning. Nothing piles up.
+**Redis is only for coordination** — sidecar discovery, message routing, and key metadata. The persistent keys are pod liveness (60s TTL), key metadata (each key until its TTL runs out; the whole hash 15 minutes after the last heartbeat), the refresh log (24h TTL, capped at 1000 entries), and each pod's refresh cursor (24h TTL), all self-cleaning. Nothing piles up.
 
 ## Use Cases
 

@@ -57,6 +57,7 @@ type Sidecar struct {
 	ready         atomic.Bool        // true once app info is fetched and registered
 	connectCancel context.CancelFunc // cancels heartbeat/pubsub goroutines on reconnect
 	reconnectCh   chan struct{}      // heartbeat signals here when it detects sustained failure
+	keyIndex      *keyIndex          // expiry of each key in this pod's registry hash, for pruning
 }
 
 func NewSidecar(cfg Config) *Sidecar {
@@ -66,6 +67,7 @@ func NewSidecar(cfg Config) *Sidecar {
 		Redis:     rdb,
 		HTTP:      &http.Client{Timeout: 5 * time.Second},
 		ProxyHTTP: &http.Client{Timeout: 2 * time.Second},
+		keyIndex:  newKeyIndex(),
 	}
 }
 
@@ -136,6 +138,7 @@ func (s *Sidecar) tryConnect(ctx context.Context) error {
 	go s.safeGo("pubsub", func() { s.SubscribePubSub(connectCtx) })()
 	// separate goroutine: a slow or retrying refresh must not stall pod-get
 	go s.safeGo("refreshlog", func() { s.ConsumeRefreshLog(connectCtx) })()
+	go s.safeGo("registryprune", func() { s.PruneRegistry(connectCtx) })()
 	return nil
 }
 
